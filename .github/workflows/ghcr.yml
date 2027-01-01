@@ -1,0 +1,83 @@
+name: 构建并发布星轨与蝶
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-main
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 检出网页与容器配置
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 登录 GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "VERSION=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - name: 构建并推送 AMD64 和 ARM64 镜像
+        run: |
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.title=星轨与蝶" \
+            --tag "$IMAGE:$VERSION" --metadata-file "$RUNNER_TEMP/build.json" --push .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build.json")
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+
+      - name: 从 GHCR 拉取 ARM64 镜像并核对静态文件
+        run: |
+          docker pull --platform linux/arm64 "$IMAGE@$DIGEST"
+          docker create --name arm-check --platform linux/arm64 "$IMAGE@$DIGEST"
+          docker cp arm-check:/srv/site "$RUNNER_TEMP/arm-site"
+          diff -qr site "$RUNNER_TEMP/arm-site"
+          docker rm arm-check
+
+      - name: 从 GHCR 拉取 AMD64 镜像并逐个请求网页文件
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE@$DIGEST"
+          docker run --platform linux/amd64 --name site-check -d \
+            --read-only --tmpfs /tmp --cap-drop ALL -p 127.0.0.1:18080:8080 "$IMAGE@$DIGEST"
+          trap 'docker logs site-check; docker rm -f site-check' EXIT
+          base=http://127.0.0.1:18080
+          curl -fsS --retry-connrefused --retry 6 "$base/" | cmp - site/index.html
+          docker exec site-check wget -q --spider http://127.0.0.1:8080/
+          while IFS= read -r -d '' file; do
+            curl -fsS --compressed "$base/${file#site/}" | cmp - "$file"
+            echo "已验证 $file"
+          done < <(find site -type f -print0)
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/Dockerfile")" = 404
+
+      - name: 更新并验证 latest 标签
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          docker buildx imagetools inspect "$IMAGE:latest"
+          docker pull --platform linux/amd64 "$IMAGE:latest"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:latest")" = "$GITHUB_SHA"
+          printf '镜像 `%s:latest`\n\n版本 `%s:%s`\n\n摘要 `%s`\n' \
+            "$IMAGE" "$IMAGE" "$VERSION" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 退出镜像仓库
+        if: always()
+        run: docker logout ghcr.io
