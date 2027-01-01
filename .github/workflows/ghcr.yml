@@ -61,7 +61,10 @@ jobs:
             --read-only --tmpfs /tmp --cap-drop ALL -p 127.0.0.1:18080:8080 "$IMAGE@$DIGEST"
           trap 'docker logs site-check; docker rm -f site-check' EXIT
           base=http://127.0.0.1:18080
-          curl -fsS --retry-connrefused --retry 6 "$base/" | cmp - site/index.html
+          # 容器端口可能先于 Nginx 就绪，先等首页完整返回再比较内容
+          curl -fsS --retry-all-errors --retry 10 --retry-delay 1 --max-time 4 \
+            --output "$RUNNER_TEMP/home.html" "$base/"
+          cmp "$RUNNER_TEMP/home.html" site/index.html
           docker exec site-check wget -q --spider http://127.0.0.1:8080/
           while IFS= read -r -d '' file; do
             curl -fsS --compressed "$base/${file#site/}" | cmp - "$file"
