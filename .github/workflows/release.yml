@@ -1,0 +1,63 @@
+name: 发布带版本号的 Docker 镜像和离线包
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 检查版本号并登录 GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: 为已通过主分支验证的镜像添加发行标签
+        run: |
+          source="$IMAGE:sha-${GITHUB_SHA::12}"
+          digest=$(docker buildx imagetools inspect "$source" | awk '$1=="Digest:" {print $2}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$digest" = "$(docker buildx imagetools inspect "$IMAGE:latest" | awk '$1=="Digest:" {print $2}')"
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE@$digest"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+
+      - name: 导出并核对两种架构的离线镜像
+        run: |
+          for arch in amd64 arm64; do
+            platform="linux/$arch"
+            docker pull --platform "$platform" "$IMAGE:$GITHUB_REF_NAME"
+            docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:latest"
+            name="muling-star-trails-linux-$arch.tar.gz"
+            docker image save --platform "$platform" "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:latest" | gzip -1 > "$name"
+            tar -xOzf "$name" manifest.json > "$RUNNER_TEMP/archive.json"
+            config=$(jq -er '.[0].Config' "$RUNNER_TEMP/archive.json")
+            tar -xOzf "$name" "$config" | jq -e --arg arch "$arch" --arg commit "$GITHUB_SHA" \
+              '.architecture == $arch and .config.Labels["org.opencontainers.image.revision"] == $commit'
+            jq -e --arg name "$IMAGE:latest" 'any(.[].RepoTags[]; . == $name)' "$RUNNER_TEMP/archive.json"
+          done
+          sha256sum *.tar.gz > SHA256SUMS
+
+      - name: 发布离线包和校验值
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '镜像 `%s:%s`\n\n摘要 `%s`\n\n选择对应架构的 tar.gz 文件，用 `docker load -i 文件名` 导入，容器监听 8080 端口\n' \
+            "$IMAGE" "$GITHUB_REF_NAME" "$DIGEST" > "$RUNNER_TEMP/release.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "星轨与蝶 $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md" *.tar.gz SHA256SUMS
+
+      - name: 退出镜像仓库
+        if: always()
+        run: docker logout ghcr.io

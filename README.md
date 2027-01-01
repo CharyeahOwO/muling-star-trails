@@ -8,15 +8,23 @@
 
 镜像为 `ghcr.io/charyeahowo/muling-star-trails:latest`，支持 Linux AMD64 和 ARM64，容器监听 `8080` 端口
 
-私有镜像需要先[登录 GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)，登录提示输入密码时使用具有 `read:packages` 权限的 GitHub 个人访问令牌（经典版）
-
 ```sh
-docker login ghcr.io -u CharyeahOwO
+docker pull ghcr.io/charyeahowo/muling-star-trails:latest
 docker run -d --pull=always --name muling-star-trails --restart unless-stopped \
   -p 127.0.0.1:8080:8080 ghcr.io/charyeahowo/muling-star-trails:latest
 ```
 
 浏览器打开 [http://127.0.0.1:8080](http://127.0.0.1:8080) 即可查看，也可将同一主机的反向代理指向该地址
+
+如果服务器无法直接连接 GHCR，可以从 [Releases](https://github.com/CharyeahOwO/muling-star-trails/releases/latest) 下载与服务器架构匹配的镜像包
+
+```sh
+docker load -i muling-star-trails-linux-amd64.tar.gz
+docker run -d --name muling-star-trails --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 ghcr.io/charyeahowo/muling-star-trails:latest
+```
+
+ARM64 设备请将文件名中的 `amd64` 替换为 `arm64`
 
 ## 更新页面
 
